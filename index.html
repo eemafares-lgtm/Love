@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Heart</title>
+<style>
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  overflow: hidden;
+}
+canvas#stage {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: #000;
+}
+
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  /* ---------- setup ---------- */
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+  const scene = document.createElement('canvas');
+  const sctx = scene.getContext('2d');
+  const bloomA = document.createElement('canvas');
+  const actx = bloomA.getContext('2d');
+  const bloomB = document.createElement('canvas');
+  const bctx = bloomB.getContext('2d');
+
+  const FONT = '"DejaVu Sans","Segoe UI","Noto Sans","Helvetica Neue",Arial,"Noto Sans CJK SC","Noto Sans CJK KR","Noto Sans CJK JP","Microsoft YaHei","Malgun Gothic","Yu Gothic","PingFang SC","Noto Sans Arabic","Noto Sans Hebrew",sans-serif';
+
+  const PHRASES = [
+    '愛してる', 'Te amo', 'Te iubesc', '사랑해', 'Anh yêu em', 'نتوم خۆش دەوێت',
+    'Ik hou van jou', '我爱你', 'Ti amo', 'Aku cinta kamu', 'Я тебя люблю',
+    'Je t\u2019aime', 'أحبك', 'Szeretlek', 'Rakastan sinua', 'Jag älskar dig',
+    'Σ\u2019 αγαπώ', 'Ich liebe dich', 'Volim te', 'Eu te amo', 'Mahal kita',
+    'אני אוהב אותך', 'Te quiero', 'Seni seviyorum', 'Mīlu tevi', 'Ti voglio bene',
+    'Ndakuda', 'Kocham cię', 'I love you', 'من تۆم خۆشدەوێ', 'Ti amo', 'Je t\u2019aime'
+  ];
+
+  const CYCLE = 18.6;           // seconds per loop
+  const T_WORDS_IN = 3.3;       // first words appear
+  const T_OUTLINE = 8.4;        // outline starts drawing
+  const T_HOLD = 11.2;          // heart fully formed
+  const T_FADE = 15.2;          // fade out begins
+  const T_FADE_END = 17.4;
+
+  const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+  const smooth = (v) => { v = clamp(v); return v * v * (3 - 2 * v); };
+  const easeIO = (v) => { v = clamp(v); return v < .5 ? 4 * v * v * v : 1 - Math.pow(-2 * v + 2, 3) / 2; };
+  const lerp = (a, b, k) => a + (b - a) * k;
+
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  let W = 0, H = 0, dpr = 1;
+  let cx, cy, hw, hh, rowH;
+  let outline = [];       // heart polygon in screen space
+  let words = [];
+  let dust = [];
+  let specks = [];
+  let dashes = [];
+  let rowsInfo = [];
+  let glitches = [];
+  let nextGlitch = 0;
+
+  /* ---------- heart geometry ---------- */
+  // implicit heart (x²+y²-1)³ - x²y³ = 0, traced by ray marching from inside
+  function F(x, y) { const a = x * x + y * y - 1; return a * a * a - x * x * y * y * y; }
+
+  function buildOutline(N) {
+    const raw = [];
+    const oy = 0.35;
+    for (let i = 0; i < N; i++) {
+      const th = Math.PI / 2 + (i / N) * Math.PI * 2;
+      const dx = Math.cos(th), dy = Math.sin(th);
+      let lo = 0, hi = 2.2;
+      for (let k = 0; k < 40; k++) {
+        const mid = (lo + hi) / 2;
+        if (F(dx * mid, oy + dy * mid) < 0) lo = mid; else hi = mid;
+      }
+      raw.push([dx * lo, oy + dy * lo]);
+    }
+    let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+    for (const p of raw) {
+      minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+      minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+    }
+    const mx = (minX + maxX) / 2, my = (minY + maxY) / 2;
+    return raw.map(p => {
+      const X = cx + (p[0] - mx) / (maxX - minX) * hw;
+      let Y = cy - (p[1] - my) / (maxY - minY) * hh;
+      const dx = Math.abs(X - cx), span = hw * 0.2;
+      if (dx < span && Y < cy - hh * 0.3) Y += hh * 0.045 * Math.pow(1 - dx / span, 1.6);
+      return [X, Y];
+    });
+  }
+
+  function intersections(y) {
+    const xs = [];
+    const n = outline.length;
+    for (let i = 0; i < n; i++) {
+      const a = outline[i], b = outline[(i + 1) % n];
+      if ((a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y)) {
+        xs.push(a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
+      }
+    }
+    xs.sort((p, q) => p - q);
+    const segs = [];
+    for (let i = 0; i + 1 < xs.length; i += 2) segs.push([xs[i], xs[i + 1]]);
+    return segs;
+  }
+
+  function rowSegments(yc) {
+    const base = intersections(yc);
+    const others = [intersections(yc - rowH * 0.42), intersections(yc + rowH * 0.42)];
+    const pad = rowH * 0.42;
+    const res = [];
+    for (const s of base) {
+      let lo = s[0], hi = s[1];
+      for (const o of others) {
+        let best = null, bestOv = 0;
+        for (const q of o) {
+          const ov = Math.min(hi, q[1]) - Math.max(lo, q[0]);
+          if (ov > bestOv) { bestOv = ov; best = q; }
+        }
+        if (!best) { hi = lo; break; }
+        lo = Math.max(lo, best[0]); hi = Math.min(hi, best[1]);
+      }
+      lo += pad; hi -= pad;
+      if (hi - lo > rowH * 3.2) res.push([lo, hi]);
+    }
+    return res;
+  }
+
+  /* ---------- layout ---------- */
+  function build() {
+    hw = Math.min(W * 0.80, H * 0.58 / 0.985);
+    hh = hw * 0.985;
+    cx = W / 2;
+    cy = H * 0.52;
+    rowH = Math.max(6, hw * 0.0272);
+    outline = buildOutline(1200);
+
+    const rng = mulberry32(1337);
+    words = [];
+    rowsInfo = [];
+    const sizeSets = [0.5, 0.6, 0.72, 0.9];
+    const sizeW = [0.22, 0.28, 0.28, 0.22];
+    const pickSize = (small) => {
+      if (small) return sizeSets[(rng() * 2) | 0];
+      let r = rng(), a = 0;
+      for (let i = 0; i < 4; i++) { a += sizeW[i]; if (r < a) return sizeSets[i]; }
+      return 0.72;
+    };
+
+    const top = cy - hh / 2, bottom = cy + hh / 2;
+    let row = 0;
+    for (let y = top + rowH * 0.9; y < bottom - rowH * 0.8; y += rowH) {
+      const segs = rowSegments(y);
+      rowsInfo.push(y);
+      for (const [lo, hi] of segs) {
+        const items = [];
+        let x = lo, guard = 0;
+        while (guard++ < 60) {
+          let placed = false;
+          for (let a = 0; a < 8; a++) {
+            const fs = Math.max(5, rowH * pickSize(a >= 3));
+            sctx.font = `700 ${fs}px ${FONT}`;
+            const txt = PHRASES[(rng() * PHRASES.length) | 0];
+            const w = sctx.measureText(txt).width;
+            const gap = items.length ? rowH * (0.28 + rng() * 0.4) : 0;
+            if (x + gap + w <= hi) {
+              items.push({ txt, fs, w, x: x + gap });
+              x += gap + w; placed = true; break;
+            }
+          }
+          if (!placed) break;
+        }
+        if (!items.length) continue;
+        let leftover = hi - x;
+        const n = items.length;
+        if (n > 1) {
+          const extra = Math.min(leftover / (n - 1), rowH * 0.55);
+          for (let i = 1; i < n; i++) items[i].x += extra * i;
+          leftover -= extra * (n - 1);
+        }
+        let dashLen = 0;
+        if (leftover > rowH * 1.1) {
+          dashLen = leftover - rowH * 0.25;
+        } else {
+          for (const it of items) it.x += leftover / 2;
+        }
+        for (const it of items) {
+          words.push(makeWord(rng, it.txt, it.fs, it.x, y, row, false, it.w));
+        }
+        if (dashLen > 0) {
+          const last = items[items.length - 1];
+          words.push(makeWord(rng, '', 0, last.x + last.w + rowH * 0.22, y, row, true, dashLen));
+        }
+      }
+      row++;
+    }
+
+    // dust (sparks that gather on the outline)
+    dust = [];
+    const nd = Math.round(Math.min(420, 160 + hw * 0.45));
+    for (let i = 0; i < nd; i++) {
+      const idx = (rng() * outline.length) | 0;
+      const p = outline[idx];
+      let nx = p[0] - cx, ny = p[1] - cy;
+      const l = Math.hypot(nx, ny) || 1; nx /= l; ny /= l;
+      const appear = T_WORDS_IN - 0.4 + rng() * 3.4;
+      const ts = Math.max(appear + 0.5, 4.5 + rng() * 4.2);
+      dust.push({
+        tx: p[0] + nx * rowH * 0.1, ty: p[1] + ny * rowH * 0.1, nx, ny,
+        sx: cx + (rng() + rng() + rng() - 1.5) * hw * 0.75,
+        sy: cy + (rng() + rng() + rng() - 1.5) * hh * 0.7,
+        appear, ts, dur: 1.4 + rng() * 1.6,
+        ph: rng() * 6.28, sp: 0.7 + rng() * 1.8, size: 0.5 + rng() * 1.1,
+        life: 2 + rng() * 4
+      });
+    }
+
+    // background specks and fragments
+    const bgr = mulberry32(99);
+    specks = [];
+    for (let i = 0; i < 170; i++) {
+      specks.push({ x: bgr() * W, y: bgr() * H, r: 0.4 + bgr() * 0.9, ph: bgr() * 6.28, sp: 0.4 + bgr() * 1.6, vy: (bgr() - 0.5) * 2.5, a: 0.18 + bgr() * 0.5 });
+    }
+    dashes = [];
+    for (let i = 0; i < 34; i++) {
+      dashes.push({ x: bgr() * W, y: bgr() * H, len: 5 + bgr() * 28, ph: bgr() * 6.28, sp: 0.3 + bgr() * 0.9 });
+    }
+  }
+
+  function makeWord(rng, txt, fs, x, y, row, dash, w) {
+    const b = 0.42 + Math.pow(rng(), 0.8) * 0.58;
+    const appear = T_WORDS_IN + rng() * 2.9;
+    const ts = Math.max(appear + 0.7, 4.8 + rng() * 3.6);
+    const sx = cx + (rng() + rng() + rng() - 1.5) * hw * 0.7;
+    const sy = cy + (rng() + rng() + rng() - 1.5) * hh * 0.68;
+    const hue = 354 + rng() * 8;
+    const light = 27 + b * 25;
+    return {
+      txt, fs, dash, w, tx: x, ty: y, row,
+      b, appear, ts, dur: 1.2 + rng() * 1.5,
+      sx, sy, ph: rng() * 6.28, sp: 0.8 + rng() * 2.2,
+      wob: (rng() - 0.5) * hw * 0.12,
+      color: `hsl(${hue},92%,${light}%)`
+    };
+  }
+
+  /* ---------- resize ---------- */
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    for (const c of [canvas, scene]) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+    bloomA.width = Math.max(2, Math.round(W * dpr / 5)); bloomA.height = Math.max(2, Math.round(H * dpr / 5));
+    bloomB.width = Math.max(2, Math.round(W * dpr / 16)); bloomB.height = Math.max(2, Math.round(H * dpr / 16));
+    build();
+  }
+
+  /* ---------- glitch ---------- */
+  function updateGlitch(T, now) {
+    glitches = glitches.filter(g => g.until > now);
+    if (T > T_HOLD && T < T_FADE + 0.8 && now > nextGlitch) {
+      const r0 = (Math.random() * rowsInfo.length) | 0;
+      glitches.push({
+        r0, r1: r0 + (Math.random() < 0.4 ? 1 : 0),
+        dx: (Math.random() < 0.5 ? -1 : 1) * rowH * (0.4 + Math.random() * 1.6),
+        until: now + 90 + Math.random() * 120,
+        streak: Math.random() < 0.6
+      });
+      nextGlitch = now + 600 + Math.random() * 1800;
+    }
+  }
+
+  /* ---------- drawing ---------- */
+  function drawBackground(c, T, tt) {
+    const vis = 0.25 + 0.75 * smooth(T / 5);
+    c.fillStyle = '#ff2a3a';
+    for (const s of specks) {
+      const tw = 0.55 + 0.45 * Math.sin(tt * s.sp + s.ph);
+      c.globalAlpha = s.a * tw * vis * 0.8;
+      const y = (s.y + tt * s.vy + H * 10) % H;
+      c.fillRect(s.x, y, s.r, s.r);
+    }
+    c.strokeStyle = '#ff3040';
+    c.lineWidth = 1;
+    for (const d of dashes) {
+      const f = Math.sin(tt * d.sp + d.ph);
+      if (f > 0.55) {
+        c.globalAlpha = (f - 0.55) * 0.9 * vis * 0.6;
+        c.beginPath(); c.moveTo(d.x, d.y); c.lineTo(d.x + d.len, d.y); c.stroke();
+      }
+    }
+    c.globalAlpha = 1;
+  }
+
+  function outlinePath(c, k) {
+    const n = outline.length, half = n / 2;
+    const a = Math.floor(half - k), b = Math.ceil(half + k);
+    c.beginPath();
+    for (let i = a; i <= b; i++) {
+      const p = outline[((i % n) + n) % n];
+      if (i === a) c.moveTo(p[0], p[1]); else c.lineTo(p[0], p[1]);
+    }
+    if (k >= half - 1) c.closePath();
+  }
+
+  function render(now) {
+    const tt = now / 1000;
+    const T = ((now - t0) / 1000) % CYCLE;
+    const c = sctx;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.globalCompositeOperation = 'source-over';
+    c.globalAlpha = 1;
+    c.fillStyle = '#000';
+    c.fillRect(0, 0, W, H);
+
+    drawBackground(c, T, tt);
+    updateGlitch(T, now);
+
+    // master fade
+    let G = 1;
+    if (T > T_FADE) G = 1 - 0.97 * smooth((T - T_FADE) / (T_FADE_END - T_FADE));
+    if (T > T_FADE_END) G = 0.03 * (1 - smooth((T - T_FADE_END) / 0.8));
+    const formed = smooth((T - T_HOLD + 1.5) / 2);
+
+    // heartbeat
+    const beat = Math.pow(Math.max(0, Math.sin(Math.PI * T * 1.15)), 10);
+    const sc = 1 + 0.02 * beat * formed;
+
+    c.save();
+    c.translate(cx, cy); c.scale(sc, sc); c.translate(-cx, -cy);
+
+    // soft inner glow
+    if (formed > 0) {
+      c.globalAlpha = 0.045 * formed * G * (0.85 + 0.15 * beat);
+      const grd = c.createRadialGradient(cx, cy - hh * 0.05, 0, cx, cy, hw * 0.62);
+      grd.addColorStop(0, 'rgba(255,30,50,1)');
+      grd.addColorStop(1, 'rgba(255,0,20,0)');
+      c.fillStyle = grd;
+      outlinePath(c, outline.length / 2); c.fill();
+    }
+
+    // words
+    c.textBaseline = 'middle';
+    c.textAlign = 'left';
+    const glitchRows = {};
+    for (const g of glitches) for (let r = g.r0; r <= g.r1; r++) glitchRows[r] = g.dx;
+
+    for (const w of words) {
+      if (T < w.appear) continue;
+      const fadeIn = clamp((T - w.appear) / 0.5);
+      let x, y, a;
+      if (T < w.ts) {
+        const flick = Math.sin(T * 14 + w.ph) > -0.2 ? 1 : 0.25;
+        x = w.sx + Math.sin(T * 0.9 * w.sp + w.ph) * 6;
+        y = w.sy + Math.cos(T * 0.8 * w.sp + w.ph) * 6;
+        a = fadeIn * 0.42 * w.b * flick;
+      } else {
+        const k = easeIO((T - w.ts) / w.dur);
+        x = lerp(w.sx, w.tx, k) + Math.sin(k * Math.PI) * w.wob;
+        y = lerp(w.sy, w.ty, k) + Math.sin(k * Math.PI) * w.wob * 0.6;
+        const arrived = T - (w.ts + w.dur);
+        const flash = arrived > 0 ? Math.max(0, 1 - arrived / 0.8) : 0;
+        const shimmer = 0.88 + 0.12 * Math.sin(tt * w.sp + w.ph);
+        a = fadeIn * (lerp(0.42, 1, k) * w.b * shimmer + flash * 0.55);
+        if (k >= 1) {
+          const gx = glitchRows[w.row];
+          if (gx) x += gx;
+        }
+      }
+      a = clamp(a * G, 0, 1);
+      if (a <= 0.01) continue;
+      c.globalAlpha = a;
+      if (w.dash) {
+        c.strokeStyle = w.color;
+        c.lineWidth = Math.max(1, rowH * 0.07);
+        c.beginPath(); c.moveTo(x, y); c.lineTo(x + w.w, y); c.stroke();
+      } else {
+        c.font = `700 ${w.fs}px ${FONT}`;
+        c.fillStyle = w.color;
+        c.fillText(w.txt, x, y);
+      }
+    }
+
+    // glitch streaks
+    for (const g of glitches) {
+      if (!g.streak) continue;
+      const y = rowsInfo[Math.min(g.r1, rowsInfo.length - 1)] || cy;
+      const grd = c.createLinearGradient(cx - hw * 0.7, 0, cx + hw * 0.7, 0);
+      grd.addColorStop(0, 'rgba(255,40,60,0)');
+      grd.addColorStop(0.5, 'rgba(255,60,80,0.28)');
+      grd.addColorStop(1, 'rgba(255,40,60,0)');
+      c.globalAlpha = G;
+      c.fillStyle = grd;
+      c.fillRect(cx - hw * 0.7, y - rowH * 0.12, hw * 1.4, rowH * 0.3);
+    }
+
+    // dust
+    c.fillStyle = '#ff4a5c';
+    for (const d of dust) {
+      if (T < d.appear) continue;
+      const fadeIn = clamp((T - d.appear) / 0.4);
+      let x, y, a;
+      if (T < d.ts) {
+        x = d.sx + Math.sin(T * d.sp + d.ph) * 8;
+        y = d.sy + Math.cos(T * d.sp * 0.8 + d.ph) * 8;
+        a = 0.4 * fadeIn;
+      } else {
+        const k = easeIO((T - d.ts) / d.dur);
+        const drift = k >= 1 ? ((tt / d.life + d.ph) % 1) : 0;
+        x = lerp(d.sx, d.tx, k) + d.nx * drift * rowH * 1.6;
+        y = lerp(d.sy, d.ty, k) + d.ny * drift * rowH * 1.6;
+        a = fadeIn * (k < 1 ? 0.6 : 0.85 * (1 - drift)) * (0.6 + 0.4 * Math.sin(tt * 3 * d.sp + d.ph));
+      }
+      a = clamp(a * G, 0, 1);
+      if (a < 0.02) continue;
+      c.globalAlpha = a;
+      c.fillRect(x, y, d.size, d.size);
+    }
+
+    // outline
+    if (T > T_OUTLINE) {
+      const prog = easeIO((T - T_OUTLINE) / 3.2);
+      const half = outline.length / 2;
+      const k = Math.max(2, prog * half);
+      const oa = clamp((T - T_OUTLINE) / 0.8) * G;
+      const lw = Math.max(1, hw * 0.0017);
+      c.lineJoin = 'round'; c.lineCap = 'round';
+      c.shadowColor = '#ff1030';
+      c.shadowBlur = Math.max(4, hw * 0.011) * (1 + 0.5 * beat);
+      c.globalAlpha = oa * 0.95;
+      c.strokeStyle = '#ff2f45';
+      c.lineWidth = lw;
+      outlinePath(c, k); c.stroke();
+      c.shadowBlur = 0;
+      c.globalAlpha = oa * 0.55;
+      c.strokeStyle = '#ffb3bc';
+      c.lineWidth = lw * 0.4;
+      c.setLineDash([lw * 1.2, lw * 2.2]);
+      c.lineDashOffset = -tt * 6;
+      outlinePath(c, k); c.stroke();
+      c.setLineDash([]);
+    }
+
+    c.restore();
+    c.globalAlpha = 1;
+
+    /* ---- compose with bloom ---- */
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(scene, 0, 0);
+
+    actx.imageSmoothingEnabled = true; actx.imageSmoothingQuality = 'high';
+    actx.clearRect(0, 0, bloomA.width, bloomA.height);
+    actx.drawImage(scene, 0, 0, bloomA.width, bloomA.height);
+    bctx.imageSmoothingEnabled = true; bctx.imageSmoothingQuality = 'high';
+    bctx.clearRect(0, 0, bloomB.width, bloomB.height);
+    bctx.drawImage(bloomA, 0, 0, bloomB.width, bloomB.height);
+
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.42;
+    ctx.drawImage(bloomA, 0, 0, canvas.width, canvas.height);
+    ctx.globalAlpha = 0.55;
+    ctx.drawImage(bloomB, 0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+
+    requestAnimationFrame(render);
+  }
+
+  /* ---------- start ---------- */
+  let t0 = performance.now();
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    t0 -= 12000; // jump to the formed heart
+  }
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(render);
+})();
+
+</script>
+</body>
+</html>
